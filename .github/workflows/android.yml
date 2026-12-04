@@ -3,13 +3,9 @@ name: ModuleCamera Android CI
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [ main, master ]
   pull_request:
-    branches:
-      - main
-      - master
+    branches: [ main, master ]
 
 permissions:
   contents: read
@@ -34,46 +30,76 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK and install required packages
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          packages: 'platform-tools platforms;android-36 build-tools;35.0.0'
-          log-accepted-android-sdk-licenses: 'false'
 
-      - name: Verify Android SDK installation
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          # sdkmanager can close the license pipe early; avoid pipefail for this command only.
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Verify Android SDK
         shell: bash
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          echo "Android SDK: ${SDK_ROOT:-not-set}"
           if [[ -z "$SDK_ROOT" ]]; then
-            echo "Android SDK path was not configured by setup-android."
+            echo "Android SDK path was not configured."
             exit 1
           fi
-          test -d "$SDK_ROOT/platforms/android-36" || {
-            echo "Missing Android SDK platform: android-36"
-            exit 1
-          }
-          test -d "$SDK_ROOT/build-tools/35.0.0" || {
-            echo "Missing Android build-tools: 35.0.0"
-            exit 1
-          }
-          echo "Android SDK packages are ready."
+          test -d "$SDK_ROOT/platforms/android-36"
+          test -d "$SDK_ROOT/build-tools/36.0.0"
+          echo "SDK ready: $SDK_ROOT"
+          sdkmanager --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0|platform-tools' || true
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.13'
 
+      - name: Show toolchain versions
+        run: |
+          java -version
+          gradle --version
+
       - name: Build debug APK
         shell: bash
-        run: gradle --no-daemon --stacktrace --warning-mode all :app:assembleDebug
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace --warning-mode all clean :app:assembleDebug 2>&1 | tee build-debug.log
+
+      - name: Print compact build error summary
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -f build-debug.log ]]; then
+            echo "===== BUILD FAILURE SUMMARY ====="
+            grep -n -i -E '(^e: |error:|FAILURE:|What went wrong|Execution failed|Could not resolve|Could not find)' build-debug.log | tail -n 45 || tail -n 90 build-debug.log
+          fi
 
       - name: Upload debug APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ModuleCamera-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload build log for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ModuleCamera-build-log
+          path: build-debug.log
+          if-no-files-found: ignore
+          retention-days: 7
           
