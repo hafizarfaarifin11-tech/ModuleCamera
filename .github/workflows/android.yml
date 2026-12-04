@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 35
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Set up JDK 17
@@ -37,7 +37,7 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Verify Android SDK and Gradle
+      - name: Verify build tools
         shell: bash
         run: |
           set -euo pipefail
@@ -46,30 +46,73 @@ jobs:
           test -d "$ANDROID_HOME/platforms/android-36"
           test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-      # Do not assume the project is at repository root. This also supports
-      # extracting/uploading ModuleCamera_Project as a nested folder.
-      - name: Locate Gradle project root
+      # The repository may contain only ModuleCamera_Project.zip (the user's
+      # current setup), or the project may already be extracted in a folder.
+      - name: Locate or extract Gradle project root
         shell: bash
         run: |
           set -euo pipefail
-          echo "Searching for settings.gradle or settings.gradle.kts under: $GITHUB_WORKSPACE"
+
           PROJECT_DIR=""
-          while IFS= read -r SETTINGS_FILE; do
-            CANDIDATE_DIR="$(dirname "$SETTINGS_FILE")"
-            if [[ ( -f "$CANDIDATE_DIR/build.gradle" || -f "$CANDIDATE_DIR/build.gradle.kts" ) \
-              && ( -f "$CANDIDATE_DIR/app/build.gradle" || -f "$CANDIDATE_DIR/app/build.gradle.kts" ) ]]; then
-              PROJECT_DIR="$CANDIDATE_DIR"
-              break
-            fi
-          done < <(find "$GITHUB_WORKSPACE" -maxdepth 8 -type f \
-            \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
-            -not -path '*/.git/*' -not -path '*/.gradle/*' -not -path '*/build/*' \
-            -print)
+
+          find_project_root() {
+            local SEARCH_BASE="$1"
+            local SETTINGS_FILE
+            local CANDIDATE_DIR
+
+            while IFS= read -r SETTINGS_FILE; do
+              CANDIDATE_DIR="$(dirname "$SETTINGS_FILE")"
+              if [[ ( -f "$CANDIDATE_DIR/build.gradle" || -f "$CANDIDATE_DIR/build.gradle.kts" ) \
+                && ( -f "$CANDIDATE_DIR/app/build.gradle" || -f "$CANDIDATE_DIR/app/build.gradle.kts" ) ]]; then
+                PROJECT_DIR="$CANDIDATE_DIR"
+                return 0
+              fi
+            done < <(find "$SEARCH_BASE" -maxdepth 12 -type f \
+              \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
+              -not -path '*/.git/*' -not -path '*/.gradle/*' -not -path '*/build/*' \
+              -print | sort)
+
+            return 1
+          }
+
+          echo "Searching for an already-extracted Gradle project under: $GITHUB_WORKSPACE"
+          if ! find_project_root "$GITHUB_WORKSPACE"; then
+            echo "No extracted project found. Searching ZIP archives in the repository..."
+
+            while IFS= read -r ARCHIVE; do
+              echo "Checking archive: $ARCHIVE"
+              if ! unzip -tqq "$ARCHIVE"; then
+                echo "Skipping invalid ZIP: $ARCHIVE"
+                continue
+              fi
+
+              if ! unzip -Z1 "$ARCHIVE" | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
+                echo "Skipping ZIP without Gradle settings: $ARCHIVE"
+                continue
+              fi
+
+              EXTRACT_DIR="$RUNNER_TEMP/modulecamera-source"
+              rm -rf "$EXTRACT_DIR"
+              mkdir -p "$EXTRACT_DIR"
+              unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+
+              if find_project_root "$EXTRACT_DIR"; then
+                echo "Found complete Gradle project inside: $ARCHIVE"
+                break
+              fi
+
+              echo "ZIP contains Gradle settings but not the required app/build.gradle(.kts): $ARCHIVE"
+              PROJECT_DIR=""
+            done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print | sort)
+          fi
 
           if [[ -z "$PROJECT_DIR" ]]; then
-            echo "::error::A complete Gradle project was not found. The required files are settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)."
-            echo "Repository root contents:"
-            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -print | sort | head -250
+            echo "::error::Could not find a complete Android Gradle project, either extracted or inside a repository ZIP."
+            echo "Expected settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)."
+            echo "Repository files (excluding .git):"
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -not -path '*/.git/*' -print | sort | head -250
+            echo "ZIP files in repository:"
+            find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print | sort
             exit 1
           fi
 
@@ -93,7 +136,7 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           cp "$APK" "$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
-          echo "APK created successfully: $GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
+          echo "APK created: $GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v6
