@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-debug-apk:
@@ -146,7 +146,7 @@ jobs:
           cp "$APK" "$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
           echo "APK created: artifacts/ModuleCamera-debug.apk"
 
-      - name: Upload debug APK
+      - name: Upload debug APK artifact (ZIP fallback)
         if: success()
         uses: actions/upload-artifact@v6
         with:
@@ -154,6 +154,24 @@ jobs:
           path: artifacts/ModuleCamera-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish direct APK download in GitHub Releases
+        if: success() && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK="$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
+          TAG="modulecamera-debug-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="ModuleCamera Debug APK - build ${GITHUB_RUN_NUMBER}"
+          NOTES="Automated Android 16 debug build from commit ${GITHUB_SHA}.\n\nInstall the APK directly on your Android device. This is a debug build, not a Play Store release."
+          gh release create "$TAG" "$APK" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --target "$GITHUB_SHA"
+          echo "Direct APK release created: $TAG"
+          echo "Open the repository's Releases tab and download ModuleCamera-debug.apk."
 
       - name: Upload build diagnostics (including failed builds)
         if: always()
