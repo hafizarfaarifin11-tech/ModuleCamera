@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build ModuleCamera APK
+    name: Locate source and build debug APK
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -25,50 +25,39 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up Java 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
       - name: Prepare Android SDK
         shell: bash
         run: |
           set -euo pipefail
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           if [[ ! -d "$SDK_ROOT" ]]; then
             echo "ERROR: Android SDK directory not found: $SDK_ROOT"
             exit 1
           fi
-
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
           SDKMANAGER="$(command -v sdkmanager || true)"
           if [[ -z "$SDKMANAGER" ]]; then
-            for candidate in \
-              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
-              "$SDK_ROOT/cmdline-tools/bin/sdkmanager"; do
-              if [[ -x "$candidate" ]]; then
-                SDKMANAGER="$candidate"
-                break
-              fi
-            done
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "ERROR: sdkmanager was not found under $SDK_ROOT/cmdline-tools"
+            exit 1
           fi
 
-          if [[ ! -d "$SDK_ROOT/platforms/android-36" || ! -d "$SDK_ROOT/build-tools/36.0.0" ]]; then
-            if [[ -z "$SDKMANAGER" ]]; then
-              echo "ERROR: sdkmanager not found; cannot install missing SDK components."
-              find "$SDK_ROOT" -maxdepth 4 -type d | sort | head -n 100
-              exit 1
-            fi
-            yes | "$SDKMANAGER" --licenses >/dev/null || true
-            "$SDKMANAGER" --install \
-              "platforms;android-36" \
-              "build-tools;36.0.0" \
-              "platform-tools"
-          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
 
           test -d "$SDK_ROOT/platforms/android-36"
           test -d "$SDK_ROOT/build-tools/36.0.0"
@@ -79,147 +68,155 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Locate project (folder or ZIP archive) and build debug APK
-        id: android-build
+      # This step supports either an extracted project folder or a ZIP uploaded
+      # directly to the repository root. It does not require a particular ZIP
+      # internal folder name.
+      - name: Locate project folder or extract project ZIP
+        id: locate-project
         shell: bash
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          BUILD_LOG="$GITHUB_WORKSPACE/build-debug.log"
-          : > "$BUILD_LOG"
-
-          is_android_project_root() {
-            local dir="$1"
-            [[ -f "$dir/settings.gradle" || -f "$dir/settings.gradle.kts" ]] || return 1
-            [[ -f "$dir/build.gradle" || -f "$dir/build.gradle.kts" ]] || return 1
-            [[ -f "$dir/app/build.gradle" || -f "$dir/app/build.gradle.kts" ]] || return 1
-          }
-
-          find_project_root() {
-            local base="$1"
-            if is_android_project_root "$base"; then
-              printf '%s\n' "$base"
-              return 0
-            fi
-            while IFS= read -r -d '' settings_file; do
-              local candidate
-              candidate="$(dirname "$settings_file")"
-              if is_android_project_root "$candidate"; then
-                printf '%s\n' "$candidate"
-                return 0
-              fi
-            done < <(find "$base" -type f \
-              \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
-              -not -path '*/.git/*' -not -path '*/.gradle/*' \
-              -not -path '*/build/*' -print0)
-            return 1
-          }
-
-          PROJECT_ROOT=""
-          PROJECT_ROOT="$(find_project_root "$GITHUB_WORKSPACE" || true)"
-
-          if [[ -z "$PROJECT_ROOT" ]]; then
-            echo "No extracted Gradle project found. Searching repository ZIP archives..."
-            mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' \
-              -not -path '*/.git/*' -not -path '*/artifacts/*' | sort)
-
-            if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
-              echo "ERROR: No Android project folder or ZIP archive found." | tee -a "$BUILD_LOG"
-              find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -not -path '*/.git/*' | sort | tee -a "$BUILD_LOG"
-              exit 1
-            fi
-
-            EXTRACT_BASE="$RUNNER_TEMP/modulecamera-unpacked"
-            rm -rf "$EXTRACT_BASE"
-            mkdir -p "$EXTRACT_BASE"
-
-            for ZIP_FILE in "${ZIP_FILES[@]}"; do
-              echo "Checking archive: $ZIP_FILE"
-              ARCHIVE_OUT="$EXTRACT_BASE/$(basename "$ZIP_FILE" .zip)"
-              mkdir -p "$ARCHIVE_OUT"
-
-              # Extract safely: reject absolute paths, traversal paths, and symlinks.
-              if ! python3 - "$ZIP_FILE" "$ARCHIVE_OUT" <<'PY'
+          python3 <<'PY'
+          import os
           import pathlib
           import stat
           import sys
           import zipfile
 
-          archive = pathlib.Path(sys.argv[1])
-          destination = pathlib.Path(sys.argv[2]).resolve()
-          try:
-              with zipfile.ZipFile(archive) as zf:
-                  for info in zf.infolist():
-                      name = info.filename.replace('\\', '/')
-                      path = pathlib.PurePosixPath(name)
-                      if path.is_absolute() or '..' in path.parts:
-                          raise ValueError(f'Unsafe ZIP entry: {info.filename}')
-                      mode = info.external_attr >> 16
-                      if stat.S_ISLNK(mode):
-                          raise ValueError(f'Symlink entry is not allowed: {info.filename}')
-                      target = (destination / pathlib.Path(*path.parts)).resolve()
-                      if target != destination and destination not in target.parents:
-                          raise ValueError(f'ZIP entry escapes destination: {info.filename}')
-                  zf.extractall(destination)
-          except Exception as exc:
-              print(f'Archive skipped: {exc}', file=sys.stderr)
-              sys.exit(1)
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          destination = pathlib.Path(os.environ["RUNNER_TEMP"]) / "modulecamera-source"
+          destination.mkdir(parents=True, exist_ok=True)
+
+          def is_project(root: pathlib.Path) -> bool:
+              settings = (root / "settings.gradle", root / "settings.gradle.kts")
+              root_build = (root / "build.gradle", root / "build.gradle.kts")
+              app_build = (root / "app/build.gradle", root / "app/build.gradle.kts")
+              return (any(p.is_file() for p in settings)
+                      and any(p.is_file() for p in root_build)
+                      and any(p.is_file() for p in app_build)
+                      and (root / "app/src/main/AndroidManifest.xml").is_file())
+
+          def find_folder_project(base: pathlib.Path):
+              if is_project(base):
+                  return base
+              for settings_file in base.rglob("settings.gradle*"):
+                  if any(part in {".git", ".gradle", "build"} for part in settings_file.parts):
+                      continue
+                  candidate = settings_file.parent
+                  if is_project(candidate):
+                      return candidate
+              return None
+
+          # First accept a project already extracted in the repository.
+          project_root = find_folder_project(workspace)
+
+          if project_root is None:
+              archives = [p for p in workspace.rglob("*")
+                          if p.is_file() and p.suffix.lower() == ".zip"
+                          and ".git" not in p.parts and "artifacts" not in p.parts]
+              archives.sort(key=lambda p: (p.name.lower() != "modulecamera_android_ci_project.zip", str(p)))
+
+              if not archives:
+                  print("ERROR: No project folder or ZIP archive exists in the repository.")
+                  print("Repository files (first 80):")
+                  for index, path in enumerate(sorted(workspace.rglob("*"))):
+                      if path.is_file() and ".git" not in path.parts:
+                          print(" -", path.relative_to(workspace))
+                          if index >= 79:
+                              break
+                  sys.exit(2)
+
+              for archive in archives:
+                  print(f"Checking ZIP: {archive.relative_to(workspace)}")
+                  try:
+                      with zipfile.ZipFile(archive) as zf:
+                          infos = zf.infolist()
+                          file_names = set()
+                          roots = []
+                          total_size = sum(info.file_size for info in infos)
+                          if total_size > 150 * 1024 * 1024:
+                              raise ValueError("ZIP uncompressed size exceeds 150 MB limit")
+
+                          for info in infos:
+                              normalized = info.filename.replace("\\", "/")
+                              member = pathlib.PurePosixPath(normalized)
+                              if member.is_absolute() or ".." in member.parts:
+                                  raise ValueError(f"Unsafe ZIP path: {info.filename}")
+                              mode = info.external_attr >> 16
+                              if stat.S_ISLNK(mode):
+                                  raise ValueError(f"ZIP symlink is not supported: {info.filename}")
+                              if not info.is_dir():
+                                  file_names.add(member)
+
+                          for member in file_names:
+                              if member.name not in {"settings.gradle", "settings.gradle.kts"}:
+                                  continue
+                              root = member.parent
+                              has_root_build = ((root / "build.gradle") in file_names
+                                                or (root / "build.gradle.kts") in file_names)
+                              has_app_build = ((root / "app/build.gradle") in file_names
+                                               or (root / "app/build.gradle.kts") in file_names)
+                              has_manifest = (root / "app/src/main/AndroidManifest.xml") in file_names
+                              if has_root_build and has_app_build and has_manifest:
+                                  roots.append(root)
+
+                          if not roots:
+                              print("  Skipped: ZIP does not contain settings + root build + app build + manifest.")
+                              continue
+
+                          chosen_root = sorted(roots, key=lambda p: (len(p.parts), str(p)))[0]
+                          extract_dir = destination / archive.stem
+                          extract_dir.mkdir(parents=True, exist_ok=True)
+                          zf.extractall(extract_dir)
+                          project_root = extract_dir.joinpath(*chosen_root.parts)
+                          if not is_project(project_root):
+                              raise ValueError("Extracted files do not match the detected Gradle project root")
+                          print(f"  Project found inside ZIP at: {chosen_root}")
+                          break
+                  except Exception as exc:
+                      print(f"  ZIP rejected: {exc}")
+
+          if project_root is None:
+              print("ERROR: Could not locate a complete Android Gradle project.")
+              print("Expected settings.gradle(.kts), build.gradle(.kts), app/build.gradle(.kts), and app/src/main/AndroidManifest.xml.")
+              print("Repository root entries:")
+              for path in sorted(workspace.iterdir()):
+                  print(" -", path.name + ("/" if path.is_dir() else ""))
+              sys.exit(3)
+
+          project_root = project_root.resolve()
+          print(f"MODULECAMERA_PROJECT_ROOT={project_root}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"MODULECAMERA_PROJECT_ROOT={project_root}\n")
           PY
-              then
-                echo "Archive could not be safely extracted; trying next archive."
-                continue
-              fi
 
-              PROJECT_ROOT="$(find_project_root "$ARCHIVE_OUT" || true)"
-              if [[ -n "$PROJECT_ROOT" ]]; then
-                echo "Found Android project inside: $ZIP_FILE"
-                break
-              fi
-            done
-          fi
-
-          if [[ -z "$PROJECT_ROOT" ]]; then
-            echo "ERROR: Could not find a complete Android Gradle project in repository folders or ZIP archives." | tee -a "$BUILD_LOG"
-            echo "Expected settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)." | tee -a "$BUILD_LOG"
-            find "$GITHUB_WORKSPACE" -maxdepth 6 -type f -not -path '*/.git/*' | sort | tee -a "$BUILD_LOG"
-            exit 1
-          fi
-
-          echo "Detected Android Gradle project root: $PROJECT_ROOT" | tee -a "$BUILD_LOG"
-          ls -la "$PROJECT_ROOT" | tee -a "$BUILD_LOG"
-
-          set +e
-          gradle --project-dir "$PROJECT_ROOT" --no-daemon --stacktrace \
-            --warning-mode all clean :app:assembleDebug 2>&1 | tee -a "$BUILD_LOG"
-          GRADLE_STATUS=${PIPESTATUS[0]}
-          set -e
-
-          if [[ "$GRADLE_STATUS" -ne 0 ]]; then
-            echo "Gradle build failed with exit code $GRADLE_STATUS" | tee -a "$BUILD_LOG"
-            exit "$GRADLE_STATUS"
-          fi
-
-          APK_PATH="$PROJECT_ROOT/app/build/outputs/apk/debug/app-debug.apk"
-          if [[ ! -f "$APK_PATH" ]]; then
-            echo "ERROR: APK output missing: $APK_PATH" | tee -a "$BUILD_LOG"
-            exit 1
-          fi
-
-          cp "$APK_PATH" "$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
-          echo "APK successfully copied to artifacts/ModuleCamera-debug.apk" | tee -a "$BUILD_LOG"
-
-      - name: Print compact failure summary
-        if: failure()
+      - name: Build debug APK
+        id: build-apk
         shell: bash
         run: |
-          echo "===== MODULECAMERA FAILURE SUMMARY ====="
-          if [[ -f "$GITHUB_WORKSPACE/build-debug.log" ]]; then
-            grep -n -i -E '(^e: |error:|FAILURE:|What went wrong|Execution failed|Could not resolve|Could not find|Unresolved reference)' \
-              "$GITHUB_WORKSPACE/build-debug.log" | tail -n 80 || tail -n 120 "$GITHUB_WORKSPACE/build-debug.log"
-          else
-            echo "Build log not created; inspect the SDK preparation step above."
+          set -euo pipefail
+          : "${MODULECAMERA_PROJECT_ROOT:?Project root was not set by the locate step}"
+          echo "Building from: $MODULECAMERA_PROJECT_ROOT"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          set +e
+          gradle --project-dir "$MODULECAMERA_PROJECT_ROOT" \
+            --no-daemon --stacktrace --warning-mode all \
+            clean :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/modulecamera-build.log"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [[ "$BUILD_STATUS" -ne 0 ]]; then
+            echo "Gradle failed. Last useful error lines:"
+            grep -E -i '(^e: |error:|FAILURE:|What went wrong|Execution failed|Could not resolve|Could not find|Unresolved reference|Manifest merger failed)' \
+              "$RUNNER_TEMP/modulecamera-build.log" | tail -n 50 || tail -n 80 "$RUNNER_TEMP/modulecamera-build.log"
+            exit "$BUILD_STATUS"
           fi
+          APK="$MODULECAMERA_PROJECT_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -f "$APK" ]]; then
+            echo "ERROR: Build completed but APK was not found at: $APK"
+            exit 4
+          fi
+          cp "$APK" "$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
+          echo "APK created successfully."
 
       - name: Upload debug APK
         if: success()
@@ -230,14 +227,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build diagnostics
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ModuleCamera-build-diagnostics
-          path: |
-            build-debug.log
-            artifacts/**
+          name: ModuleCamera-build-log
+          path: ${{ runner.temp }}/modulecamera-build.log
           if-no-files-found: ignore
           retention-days: 7
           
