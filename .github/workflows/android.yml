@@ -3,9 +3,9 @@ name: ModuleCamera Android CI
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -17,8 +17,6 @@ concurrency:
 jobs:
   build:
     name: Build ModuleCamera APK
-    # Pin Ubuntu 24.04 because its hosted image includes Android SDK 36
-    # and Build Tools 36.0.0; no separate SDK installer action is required.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -32,60 +30,64 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Verify preinstalled Android SDK
+      - name: Prepare Android SDK
         shell: bash
         run: |
           set -euo pipefail
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           if [[ ! -d "$SDK_ROOT" ]]; then
-            echo "ERROR: Android SDK directory does not exist: $SDK_ROOT"
-            echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
-            echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+            echo "ERROR: Android SDK directory not found: $SDK_ROOT"
             exit 1
           fi
 
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
-          REQUIRED_PATHS=(
-            "$SDK_ROOT/platform-tools"
-            "$SDK_ROOT/platforms/android-36"
-            "$SDK_ROOT/build-tools/36.0.0"
-          )
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            for candidate in \
+              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              "$SDK_ROOT/cmdline-tools/bin/sdkmanager"; do
+              if [[ -x "$candidate" ]]; then
+                SDKMANAGER="$candidate"
+                break
+              fi
+            done
+          fi
 
-          for required_path in "${REQUIRED_PATHS[@]}"; do
-            if [[ ! -d "$required_path" ]]; then
-              echo "ERROR: Required Android SDK component is missing: $required_path"
-              echo "Installed SDK folders:"
-              find "$SDK_ROOT" -maxdepth 3 -type d | sort | head -n 120
+          if [[ ! -d "$SDK_ROOT/platforms/android-36" || ! -d "$SDK_ROOT/build-tools/36.0.0" ]]; then
+            if [[ -z "$SDKMANAGER" ]]; then
+              echo "ERROR: sdkmanager not found; cannot install missing SDK components."
+              find "$SDK_ROOT" -maxdepth 4 -type d | sort | head -n 100
               exit 1
             fi
-            echo "Found: $required_path"
-          done
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" --install \
+              "platforms;android-36" \
+              "build-tools;36.0.0" \
+              "platform-tools"
+          fi
 
-          echo "Android SDK is ready at: $SDK_ROOT"
+          test -d "$SDK_ROOT/platforms/android-36"
+          test -d "$SDK_ROOT/build-tools/36.0.0"
+          echo "Android SDK ready: $SDK_ROOT"
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.13'
 
-      - name: Show build tool versions
-        shell: bash
-        run: |
-          java -version
-          gradle --version
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-
-      - name: Find project and build debug APK
+      - name: Locate project (folder or ZIP archive) and build debug APK
+        id: android-build
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          BUILD_LOG="$GITHUB_WORKSPACE/build-debug.log"
+          : > "$BUILD_LOG"
 
           is_android_project_root() {
             local dir="$1"
@@ -94,54 +96,118 @@ jobs:
             [[ -f "$dir/app/build.gradle" || -f "$dir/app/build.gradle.kts" ]] || return 1
           }
 
-          PROJECT_ROOT=""
-          if is_android_project_root "$GITHUB_WORKSPACE"; then
-            PROJECT_ROOT="$GITHUB_WORKSPACE"
-          else
+          find_project_root() {
+            local base="$1"
+            if is_android_project_root "$base"; then
+              printf '%s\n' "$base"
+              return 0
+            fi
             while IFS= read -r -d '' settings_file; do
+              local candidate
               candidate="$(dirname "$settings_file")"
               if is_android_project_root "$candidate"; then
-                PROJECT_ROOT="$candidate"
-                break
+                printf '%s\n' "$candidate"
+                return 0
               fi
-            done < <(find "$GITHUB_WORKSPACE" -type f \
+            done < <(find "$base" -type f \
               \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
               -not -path '*/.git/*' -not -path '*/.gradle/*' \
               -not -path '*/build/*' -print0)
+            return 1
+          }
+
+          PROJECT_ROOT=""
+          PROJECT_ROOT="$(find_project_root "$GITHUB_WORKSPACE" || true)"
+
+          if [[ -z "$PROJECT_ROOT" ]]; then
+            echo "No extracted Gradle project found. Searching repository ZIP archives..."
+            mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' \
+              -not -path '*/.git/*' -not -path '*/artifacts/*' | sort)
+
+            if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
+              echo "ERROR: No Android project folder or ZIP archive found." | tee -a "$BUILD_LOG"
+              find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -not -path '*/.git/*' | sort | tee -a "$BUILD_LOG"
+              exit 1
+            fi
+
+            EXTRACT_BASE="$RUNNER_TEMP/modulecamera-unpacked"
+            rm -rf "$EXTRACT_BASE"
+            mkdir -p "$EXTRACT_BASE"
+
+            for ZIP_FILE in "${ZIP_FILES[@]}"; do
+              echo "Checking archive: $ZIP_FILE"
+              ARCHIVE_OUT="$EXTRACT_BASE/$(basename "$ZIP_FILE" .zip)"
+              mkdir -p "$ARCHIVE_OUT"
+
+              # Extract safely: reject absolute paths, traversal paths, and symlinks.
+              if ! python3 - "$ZIP_FILE" "$ARCHIVE_OUT" <<'PY'
+          import pathlib
+          import stat
+          import sys
+          import zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          try:
+              with zipfile.ZipFile(archive) as zf:
+                  for info in zf.infolist():
+                      name = info.filename.replace('\\', '/')
+                      path = pathlib.PurePosixPath(name)
+                      if path.is_absolute() or '..' in path.parts:
+                          raise ValueError(f'Unsafe ZIP entry: {info.filename}')
+                      mode = info.external_attr >> 16
+                      if stat.S_ISLNK(mode):
+                          raise ValueError(f'Symlink entry is not allowed: {info.filename}')
+                      target = (destination / pathlib.Path(*path.parts)).resolve()
+                      if target != destination and destination not in target.parents:
+                          raise ValueError(f'ZIP entry escapes destination: {info.filename}')
+                  zf.extractall(destination)
+          except Exception as exc:
+              print(f'Archive skipped: {exc}', file=sys.stderr)
+              sys.exit(1)
+          PY
+              then
+                echo "Archive could not be safely extracted; trying next archive."
+                continue
+              fi
+
+              PROJECT_ROOT="$(find_project_root "$ARCHIVE_OUT" || true)"
+              if [[ -n "$PROJECT_ROOT" ]]; then
+                echo "Found Android project inside: $ZIP_FILE"
+                break
+              fi
+            done
           fi
 
           if [[ -z "$PROJECT_ROOT" ]]; then
-            echo "ERROR: No complete Android Gradle project was found."
-            echo "Expected settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)."
-            find "$GITHUB_WORKSPACE" -maxdepth 6 -type f \
-              -not -path '*/.git/*' -not -path '*/.gradle/*' | sort | head -n 250
+            echo "ERROR: Could not find a complete Android Gradle project in repository folders or ZIP archives." | tee -a "$BUILD_LOG"
+            echo "Expected settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)." | tee -a "$BUILD_LOG"
+            find "$GITHUB_WORKSPACE" -maxdepth 6 -type f -not -path '*/.git/*' | sort | tee -a "$BUILD_LOG"
             exit 1
           fi
 
-          echo "Detected Android Gradle project root: $PROJECT_ROOT"
-          ls -la "$PROJECT_ROOT"
+          echo "Detected Android Gradle project root: $PROJECT_ROOT" | tee -a "$BUILD_LOG"
+          ls -la "$PROJECT_ROOT" | tee -a "$BUILD_LOG"
 
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
           set +e
-          gradle --project-dir "$PROJECT_ROOT" \
-            --no-daemon --stacktrace --warning-mode all \
-            clean :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build-debug.log"
+          gradle --project-dir "$PROJECT_ROOT" --no-daemon --stacktrace \
+            --warning-mode all clean :app:assembleDebug 2>&1 | tee -a "$BUILD_LOG"
           GRADLE_STATUS=${PIPESTATUS[0]}
           set -e
 
           if [[ "$GRADLE_STATUS" -ne 0 ]]; then
-            echo "Gradle build failed with exit code $GRADLE_STATUS"
+            echo "Gradle build failed with exit code $GRADLE_STATUS" | tee -a "$BUILD_LOG"
             exit "$GRADLE_STATUS"
           fi
 
           APK_PATH="$PROJECT_ROOT/app/build/outputs/apk/debug/app-debug.apk"
           if [[ ! -f "$APK_PATH" ]]; then
-            echo "ERROR: APK not found at $APK_PATH"
+            echo "ERROR: APK output missing: $APK_PATH" | tee -a "$BUILD_LOG"
             exit 1
           fi
 
           cp "$APK_PATH" "$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
-          echo "APK created: artifacts/ModuleCamera-debug.apk"
+          echo "APK successfully copied to artifacts/ModuleCamera-debug.apk" | tee -a "$BUILD_LOG"
 
       - name: Print compact failure summary
         if: failure()
@@ -150,9 +216,9 @@ jobs:
           echo "===== MODULECAMERA FAILURE SUMMARY ====="
           if [[ -f "$GITHUB_WORKSPACE/build-debug.log" ]]; then
             grep -n -i -E '(^e: |error:|FAILURE:|What went wrong|Execution failed|Could not resolve|Could not find|Unresolved reference)' \
-              "$GITHUB_WORKSPACE/build-debug.log" | tail -n 60 || tail -n 120 "$GITHUB_WORKSPACE/build-debug.log"
+              "$GITHUB_WORKSPACE/build-debug.log" | tail -n 80 || tail -n 120 "$GITHUB_WORKSPACE/build-debug.log"
           else
-            echo "No Gradle build log exists. Check SDK verification and setup steps above."
+            echo "Build log not created; inspect the SDK preparation step above."
           fi
 
       - name: Upload debug APK
@@ -164,12 +230,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload diagnostic log
+      - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ModuleCamera-build-log
-          path: build-debug.log
+          name: ModuleCamera-build-diagnostics
+          path: |
+            build-debug.log
+            artifacts/**
           if-no-files-found: ignore
           retention-days: 7
           
