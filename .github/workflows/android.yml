@@ -13,7 +13,7 @@ jobs:
   build-debug-apk:
     name: Build debug APK (Android 16)
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -37,7 +37,7 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Verify build tools
+      - name: Verify Java, Gradle, and Android SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -46,20 +46,16 @@ jobs:
           test -d "$ANDROID_HOME/platforms/android-36"
           test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-      # The repository may contain only ModuleCamera_Project.zip (the user's
-      # current setup), or the project may already be extracted in a folder.
       - name: Locate or extract Gradle project root
         shell: bash
         run: |
           set -euo pipefail
-
           PROJECT_DIR=""
 
           find_project_root() {
             local SEARCH_BASE="$1"
             local SETTINGS_FILE
             local CANDIDATE_DIR
-
             while IFS= read -r SETTINGS_FILE; do
               CANDIDATE_DIR="$(dirname "$SETTINGS_FILE")"
               if [[ ( -f "$CANDIDATE_DIR/build.gradle" || -f "$CANDIDATE_DIR/build.gradle.kts" ) \
@@ -71,78 +67,100 @@ jobs:
               \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
               -not -path '*/.git/*' -not -path '*/.gradle/*' -not -path '*/build/*' \
               -print | sort)
-
             return 1
           }
 
-          echo "Searching for an already-extracted Gradle project under: $GITHUB_WORKSPACE"
+          echo "Searching for an extracted Gradle project..."
           if ! find_project_root "$GITHUB_WORKSPACE"; then
-            echo "No extracted project found. Searching ZIP archives in the repository..."
-
+            echo "No extracted project found; checking ZIP files..."
             while IFS= read -r ARCHIVE; do
               echo "Checking archive: $ARCHIVE"
               if ! unzip -tqq "$ARCHIVE"; then
                 echo "Skipping invalid ZIP: $ARCHIVE"
                 continue
               fi
-
               if ! unzip -Z1 "$ARCHIVE" | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
                 echo "Skipping ZIP without Gradle settings: $ARCHIVE"
                 continue
               fi
-
               EXTRACT_DIR="$RUNNER_TEMP/modulecamera-source"
               rm -rf "$EXTRACT_DIR"
               mkdir -p "$EXTRACT_DIR"
               unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
-
               if find_project_root "$EXTRACT_DIR"; then
-                echo "Found complete Gradle project inside: $ARCHIVE"
+                echo "Found complete project inside ZIP."
                 break
               fi
-
-              echo "ZIP contains Gradle settings but not the required app/build.gradle(.kts): $ARCHIVE"
+              echo "ZIP did not contain a complete Gradle app project: $ARCHIVE"
               PROJECT_DIR=""
             done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print | sort)
           fi
 
           if [[ -z "$PROJECT_DIR" ]]; then
-            echo "::error::Could not find a complete Android Gradle project, either extracted or inside a repository ZIP."
-            echo "Expected settings.gradle(.kts), build.gradle(.kts), and app/build.gradle(.kts)."
-            echo "Repository files (excluding .git):"
-            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -not -path '*/.git/*' -print | sort | head -250
-            echo "ZIP files in repository:"
-            find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print | sort
+            echo "::error::Gradle project root not found."
+            echo "Expected settings.gradle(.kts), root build.gradle(.kts), and app/build.gradle(.kts)."
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -not -path '*/.git/*' -print | sort | head -200
             exit 1
           fi
 
           echo "Detected Gradle project root: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Build debug APK
+      - name: Build debug APK (save full log)
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics" "$GITHUB_WORKSPACE/artifacts"
+          LOG="$GITHUB_WORKSPACE/diagnostics/gradle-build.log"
+          SUMMARY="$GITHUB_WORKSPACE/diagnostics/BUILD_ERROR_SUMMARY.txt"
           cd "$PROJECT_DIR"
-          echo "Building from: $(pwd)"
-          gradle --no-daemon --stacktrace --warning-mode all clean assembleDebug
+          echo "Building ModuleCamera from: $PROJECT_DIR"
+          echo "Full Gradle output will be uploaded as an artifact."
+
+          if gradle --no-daemon --stacktrace --warning-mode all --console=plain clean assembleDebug > "$LOG" 2>&1; then
+            echo "Gradle build command finished successfully."
+            tail -n 30 "$LOG"
+          else
+            BUILD_STATUS=$?
+            {
+              echo "ModuleCamera build failed (exit code $BUILD_STATUS)."
+              echo
+              echo "=== Error lines ==="
+              grep -n -E '(^e: |^.*\.kt:[0-9]+:[0-9]+:|^FAILURE:|^What went wrong:|^Execution failed for task|^A problem occurred|^Could not resolve|^Could not find|^Unresolved reference|^error:|^> Task .*FAILED|^Caused by:|requires .* Gradle|Minimum supported Gradle|plugin.*requires)' "$LOG" | tail -n 80 || true
+              echo
+              echo "=== Last 60 log lines ==="
+              tail -n 60 "$LOG"
+              echo
+              echo "Full log is attached as the ModuleCamera-build-diagnostics artifact."
+            } > "$SUMMARY"
+            cat "$SUMMARY"
+            exit "$BUILD_STATUS"
+          fi
 
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           if [[ ! -s "$APK" ]]; then
-            echo "::error::Gradle finished but app-debug.apk was not created at $APK"
-            find "$PROJECT_DIR/app/build/outputs" -maxdepth 6 -type f -print 2>/dev/null || true
+            printf 'Gradle reported success but APK was not found: %s\n' "$APK" > "$SUMMARY"
+            cat "$SUMMARY"
             exit 1
           fi
-
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
           cp "$APK" "$GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
-          echo "APK created: $GITHUB_WORKSPACE/artifacts/ModuleCamera-debug.apk"
+          echo "APK created: artifacts/ModuleCamera-debug.apk"
 
       - name: Upload debug APK
+        if: success()
         uses: actions/upload-artifact@v6
         with:
           name: ModuleCamera-debug-apk
           path: artifacts/ModuleCamera-debug.apk
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build diagnostics (including failed builds)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ModuleCamera-build-diagnostics
+          path: diagnostics/
+          if-no-files-found: ignore
           retention-days: 14
           
